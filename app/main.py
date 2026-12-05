@@ -17,7 +17,8 @@ import math
 import sys
 import atexit
 from config import (GshareConfig, CONFIG_PATH, INIT_FLAG_PATH,
-                    LAST_SHUTDOWN_PATH, FOLDER_SCAN_CACHE_PATH, LOG_DIR, LOG_FILE_PATH)  # type: ignore
+                    LAST_SHUTDOWN_PATH, FOLDER_SCAN_CACHE_PATH, LOG_DIR, LOG_FILE_PATH,
+                    is_config_complete)  # type: ignore
 from proxmox_api import ProxmoxAPI
 from web_server import GshareWebServer
 from smb_manager import SMBManager
@@ -1805,62 +1806,37 @@ def update_timezone(timezone='Asia/Seoul'):
 
 
 def check_config_complete():
-    """설정이 완료되었는지 확인"""
+    """설정이 완료되었는지 확인
+
+    완료 판정 규칙은 config.is_config_complete()에 모아 두었다.
+    (/update_config 등으로 config.yaml을 갱신할 때도 같은 규칙으로 .init_complete를
+    함께 갱신해야 재시작 후 셋업 화면으로 빠지지 않는다.)
+    """
     logging.debug("설정 완료 여부 확인 시작")
     try:
         # 모든 실행이 Docker 환경에서 이루어진다고 가정
         config_path = CONFIG_PATH
         init_flag_path = INIT_FLAG_PATH
 
-        # 초기화 완료 플래그 확인
-        init_flag_exists = os.path.exists(init_flag_path)
-
-        # 설정 파일 존재 확인
-        config_exists = os.path.exists(config_path)
-
         # 두 파일 중 하나라도 없으면 설정이 완료되지 않은 것으로 판단
-        if not config_exists or not init_flag_exists:
+        if not os.path.exists(config_path) or not os.path.exists(init_flag_path):
             logging.info("설정 파일 또는 초기화 플래그가 없습니다. 설정이 완료되지 않았습니다.")
             return False
 
-        # 파일 수정 시간 비교
+        if not os.path.getsize(init_flag_path):
+            logging.warning("초기화 플래그 파일이 비어있습니다.")
+            return False
+
+        # 초기화 플래그 시간이 config 파일 수정 시간 이후인지 확인
         try:
-            # config.yaml 파일의 수정 시간
-            config_mtime = os.path.getmtime(config_path)
-
-            # init_flag 파일의 내용에서 시간 읽기
-            with open(init_flag_path, 'r') as f:
-                init_flag_time_str = f.read().strip()
-
-            # init_flag 파일이 비어있거나 형식이 잘못된 경우
-            if not init_flag_time_str:
-                logging.warning("초기화 플래그 파일이 비어있습니다.")
-                return False
-
-            try:
-                # 문자열을 datetime 객체로 변환
-                init_flag_time = datetime.strptime(
-                    init_flag_time_str, '%Y-%m-%d %H:%M:%S')
-                config_time = datetime.fromtimestamp(config_mtime)
-
-                # 초기화 플래그 시간이 config 파일 수정 시간보다 이후인지 확인
-                is_valid = init_flag_time >= config_time
-
-                if not is_valid:
-                    logging.debug("설정 파일이 초기화 완료 이후에 수정되었습니다. 재설정이 필요합니다.")
-                    return False
-
-            except ValueError as e:
-                logging.error(f"초기화 플래그 시간 형식 오류: {e}")
-                # 시간 형식 오류의 경우, 플래그 파일을 업데이트
-                with open(init_flag_path, 'w') as f:
-                    current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                    f.write(current_time)
-                logging.debug(f"초기화 플래그 시간을 현재 시간({current_time})으로 업데이트했습니다.")
-                return True
-
+            is_valid = is_config_complete(
+                config_path, init_flag_path, repair_invalid_flag=True)
         except Exception as e:
             logging.error(f"파일 시간 비교 중 오류 발생: {e}")
+            return False
+
+        if not is_valid:
+            logging.debug("설정 파일이 초기화 완료 이후에 수정되었습니다. 재설정이 필요합니다.")
             return False
 
         # 모든 조건을 통과하면 설정 완료로 판단
