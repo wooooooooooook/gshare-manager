@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import os
 import yaml
+from datetime import datetime
 from typing import Dict, Any, Optional, List
 
 # 경로 관련 상수
@@ -13,6 +14,76 @@ RESTART_FLAG_PATH = os.path.join(CONFIG_DIR, '.restart_in_progress')
 LAST_SHUTDOWN_PATH = os.path.join(CONFIG_DIR, '.last_shutdown')
 FOLDER_SCAN_CACHE_PATH = os.path.join(CONFIG_DIR, '.folder_scan_cache.json')
 LOG_FILE_PATH = os.path.join(LOG_DIR, 'gshare_manager.log')
+INIT_FLAG_TIME_FORMAT = '%Y-%m-%d %H:%M:%S'
+
+
+def is_config_complete(config_path: Optional[str] = None,
+                       init_flag_path: Optional[str] = None,
+                       repair_invalid_flag: bool = False) -> bool:
+    """config.yaml과 `.init_complete` 시각을 비교해 초기 설정 완료 여부를 판단한다.
+
+    `.init_complete`는 초 단위 문자열이므로 config.yaml의 mtime도 초 단위로 내려
+    비교한다(같은 초에 저장했는데 mtime의 소수점 이하 때문에 미완료로 판정되지 않도록).
+    repair_invalid_flag가 True면 형식이 깨진 플래그를 현재 시각으로 복구한다.
+    """
+    config_path = config_path or CONFIG_PATH
+    init_flag_path = init_flag_path or INIT_FLAG_PATH
+
+    if not os.path.exists(config_path) or not os.path.exists(init_flag_path):
+        return False
+
+    try:
+        config_mtime = os.path.getmtime(config_path)
+    except OSError:
+        return False
+
+    try:
+        with open(init_flag_path, 'r', encoding='utf-8') as f:
+            init_flag_time_str = f.read().strip()
+    except OSError:
+        return False
+
+    if not init_flag_time_str:
+        return False
+
+    try:
+        init_flag_time = datetime.strptime(init_flag_time_str, INIT_FLAG_TIME_FORMAT)
+    except ValueError:
+        if not repair_invalid_flag:
+            return False
+        refresh_init_flag(config_path, init_flag_path)
+        return True
+
+    config_time = datetime.fromtimestamp(config_mtime).replace(microsecond=0)
+    return init_flag_time >= config_time
+
+
+def refresh_init_flag(config_path: Optional[str] = None,
+                      init_flag_path: Optional[str] = None) -> str:
+    """`.init_complete`에 완료 시각을 기록하고 기록한 문자열을 돌려준다.
+
+    config.yaml mtime보다 앞서지 않도록 max(현재 시각, config mtime)을 초 단위로 쓴다.
+    config.yaml을 갱신한 뒤 호출하면 재시작 시 셋업 화면으로 빠지지 않는다.
+    """
+    config_path = config_path or CONFIG_PATH
+    init_flag_path = init_flag_path or INIT_FLAG_PATH
+
+    now = datetime.now().replace(microsecond=0)
+    try:
+        config_time = datetime.fromtimestamp(
+            os.path.getmtime(config_path)).replace(microsecond=0)
+    except OSError:
+        config_time = now
+
+    flag_time = max(now, config_time).strftime(INIT_FLAG_TIME_FORMAT)
+
+    config_dir = os.path.dirname(init_flag_path)
+    if config_dir:
+        os.makedirs(config_dir, exist_ok=True)
+    with open(init_flag_path, 'w', encoding='utf-8') as f:
+        f.write(flag_time)
+
+    return flag_time
 
 @dataclass
 class GshareConfig:
@@ -165,10 +236,13 @@ class GshareConfig:
         # 환경 변수가 설정되어 있고, YAML과 다른 경우 YAML 업데이트
         if env_log_level and env_log_level != yaml_log_level:
             yaml_config['log_level'] = env_log_level
-            # YAML 파일 업데이트
+            # YAML 파일 업데이트 (초기 설정이 끝난 상태였다면 완료 플래그도 함께 갱신)
+            setup_was_complete = is_config_complete(config_path)
             try:
                 with open(config_path, 'w', encoding='utf-8') as f:
                     yaml.dump(yaml_config, f, allow_unicode=True, default_flow_style=False)
+                if setup_was_complete:
+                    refresh_init_flag(config_path)
                 print(f"로그 레벨 업데이트됨: {env_log_level} (환경 변수 값으로)")
             except Exception as e:
                 print(f"YAML 업데이트 실패: {e}")
@@ -238,6 +312,10 @@ class GshareConfig:
         """YAML 설정 파일 업데이트"""
         # Docker 환경을 가정하고 설정 파일 경로 고정
         yaml_path = CONFIG_PATH
+
+        # 쓰기 전에 초기 설정이 이미 완료된 상태였는지 기억해 둔다.
+        # (쓰고 나면 플래그가 낡아 미완료로 보이므로 순서가 중요하다.)
+        setup_was_complete = is_config_complete(yaml_path)
         
         try:
             if os.path.exists(yaml_path):
@@ -392,6 +470,12 @@ class GshareConfig:
         os.makedirs(os.path.dirname(yaml_path), exist_ok=True)
         with open(yaml_path, 'w', encoding='utf-8') as f:
             yaml.dump(yaml_config, f, allow_unicode=True, default_flow_style=False)
+
+        # 이미 초기 설정이 끝난 뒤의 부분 업데이트(/update_config, MQTT 값 저장 등)라면
+        # 재시작 시 셋업 화면으로 빠지지 않도록 완료 플래그도 함께 갱신한다.
+        # 초기 설정 전이었다면 플래그를 만들지 않아 미완료 상태가 유지된다.
+        if setup_was_complete:
+            refresh_init_flag(yaml_path)
 
     @staticmethod
     def load_template_config() -> Dict[str, Any]:

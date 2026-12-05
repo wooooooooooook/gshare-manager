@@ -14,7 +14,8 @@ import socket
 import tempfile
 import shutil
 from config import (GshareConfig, CONFIG_PATH, INIT_FLAG_PATH,
-                    RESTART_FLAG_PATH, LOG_FILE_PATH)  # type: ignore
+                    RESTART_FLAG_PATH, LOG_FILE_PATH,
+                    INIT_FLAG_TIME_FORMAT, refresh_init_flag)  # type: ignore
 import time
 import traceback
 from flask_socketio import SocketIO  # type: ignore
@@ -533,15 +534,12 @@ class GshareWebServer:
                 logging.debug(
                     f"설정 파일 업데이트 시간: {config_time.strftime('%Y-%m-%d %H:%M:%S')}")
 
-                time.sleep(1)
-
-                current_time = datetime.now()
-                with open(init_flag_path, 'w') as f:
-                    time_str = current_time.strftime('%Y-%m-%d %H:%M:%S')
-                    f.write(time_str)
+                # 플래그는 config.yaml mtime 이상(초 단위)으로 기록된다.
+                time_str = refresh_init_flag(config_path, init_flag_path)
                 logging.debug(f"초기화 완료 플래그 생성 시간: {time_str}")
 
-                time_diff = (current_time - config_time).total_seconds()
+                flag_time = datetime.strptime(time_str, INIT_FLAG_TIME_FORMAT)
+                time_diff = (flag_time - config_time).total_seconds()
                 logging.debug(f"설정 파일과 초기화 플래그 사이 시간 차이: {time_diff:.2f}초")
 
                 if time_diff < 0:
@@ -549,8 +547,10 @@ class GshareWebServer:
                         "초기화 플래그가 설정 파일보다 이른 시간으로 설정되었습니다. 문제가 발생할 수 있습니다.")
             except Exception as e:
                 logging.error(f"파일 시간 설정 중 오류 발생: {e}")
-                with open(init_flag_path, 'w') as f:
-                    f.write(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+                try:
+                    refresh_init_flag(config_path, init_flag_path)
+                except Exception as flag_error:
+                    logging.error(f"초기화 완료 플래그 갱신 실패: {flag_error}")
 
             logging.debug("설정 저장 완료 - 설정 완료 페이지로 이동합니다.")
             return render_template('setup_complete.html')
