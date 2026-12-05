@@ -793,6 +793,15 @@ class GShareManager:
         self.last_file_event_time: Optional[float] = None
         self.recent_mount_days: int = 3
 
+        # VM 재부팅 상태
+        # - _reboot_in_progress: 재부팅 절차(종료 대기/시작) 진행 중
+        # - _last_reboot_attempt: 마지막 재부팅 명령 시각(monotonic). uptime이 0으로
+        #   리셋되기 전 체크 주기가 돌아도 중복 재부팅하지 않도록 쿨다운에 사용한다.
+        self._reboot_in_progress = False
+        self._reboot_lock = threading.Lock()
+        self._last_reboot_attempt = 0.0
+        self._reboot_cooldown_seconds = 600.0
+
         # VM 마지막 종료 시간 로드
         self.last_shutdown_time = self._load_last_shutdown_time()
 
@@ -941,6 +950,10 @@ class GShareManager:
             return f"{secs}초"
 
     def _send_shutdown_webhook(self) -> None:
+        # 재부팅 중에는 유휴 종료가 끼어들어 VM을 끄거나 SMB를 내리지 않도록 막는다.
+        if self._reboot_in_progress:
+            logging.info("재부팅 중이므로 종료 웹훅 전송을 건너뜁니다.")
+            return
         if self.proxmox_api.is_vm_running():
             try:
                 response = requests.post(
@@ -962,29 +975,41 @@ class GShareManager:
         else:
             logging.info("종료 웹훅을 전송하려했지만 vm이 이미 종료상태입니다.")
 
-    def reboot_vm(self) -> None:
+    def reboot_vm(self, reason: str = 'manual', force: bool = False) -> bool:
         """VM을 재부팅한다. SMB 공유는 유지한 채 VM만 껐다 켠다.
         호출 즉시 반환하고 실제 재부팅은 백그라운드 스레드에서 진행한다.
-        이미 재부팅 중이면 아무 일도 하지 않는다."""
-        import threading
+        이미 재부팅 중이거나 쿨다운 중이면 아무 일도 하지 않고 False를 반환한다.
+        """
+        with self._reboot_lock:
+            # 재부팅 중복 방지
+            if self._reboot_in_progress:
+                logging.info("이미 재부팅 절차가 진행 중입니다. 새 요청을 무시합니다.")
+                return False
 
-        # 재부팅 중복 방지
-        if getattr(self, '_reboot_in_progress', False):
-            logging.info("이미 재부팅 절차가 진행 중입니다. 새 요청을 무시합니다.")
-            return
+            now = time.monotonic()
+            if (not force and self._last_reboot_attempt > 0 and
+                    now - self._last_reboot_attempt < self._reboot_cooldown_seconds):
+                logging.info(
+                    f"마지막 재부팅 명령을 {now - self._last_reboot_attempt:.0f}초 전에 전송했습니다. "
+                    f"중복 재부팅을 생략합니다. (쿨다운 {self._reboot_cooldown_seconds:.0f}초)")
+                return False
 
-        self._reboot_in_progress = True
+            self._reboot_in_progress = True
+            self._last_reboot_attempt = now
+
+        # 자동 재부팅 시 예약된 유휴 종료가 뒤늦게 VM을 꺼버리지 않도록 취소한다.
+        self.pending_stop_at = None
+
         try:
             def _do_reboot():
                 try:
-                    logging.info("=== VM 재부팅 시작 ===")
+                    logging.info(f"=== VM 재부팅 시작 (사유: {reason}) ===")
 
-                    # 1) VM이 실행 중이면 종료
+                    # 1) VM이 실행 중이면 종료 (SMB 공유는 내리지 않는다)
                     if self.proxmox_api.is_vm_running():
                         logging.info("VM 종료 요청 전송 중...")
                         if not self.proxmox_api.stop_vm():
                             logging.error("VM 종료 명령 전송에 실패했습니다.")
-                            self._reboot_in_progress = False
                             return
 
                         # 종료 확인 폴링 (최대 90초)
@@ -1017,12 +1042,62 @@ class GShareManager:
 
             thread = threading.Thread(target=_do_reboot, daemon=True)
             thread.start()
+            return True
         except Exception as e:
             logging.error(f"재부팅 스레드 시작 실패: {e}")
             self._reboot_in_progress = False
+            return False
+
+    def check_auto_reboot(self) -> bool:
+        """Android VM 가동 시간이 설정값(시간) 이상이면 SMB를 유지한 채 재부팅한다.
+
+        설정값이 0 이하이면 비활성화다. 재부팅 중이거나 쿨다운 중이면 아무 일도 하지 않는다.
+        재부팅을 시작했으면 True를 반환한다.
+        """
+        try:
+            hours = float(getattr(self.config, 'VM_AUTO_REBOOT_HOURS', 0) or 0)
+        except (TypeError, ValueError):
+            hours = 0.0
+        if not math.isfinite(hours) or hours <= 0:
+            return False
+
+        if not getattr(self.config, 'VM_MONITOR_ENABLED', True):
+            return False
+        if self._reboot_in_progress:
+            return False
+        if not self.proxmox_api.is_vm_running():
+            return False
+
+        uptime = self.proxmox_api.get_vm_uptime()
+        if uptime is None or uptime < hours * 3600:
+            return False
+
+        logging.info(
+            f"안드로이드 VM 가동 시간이 {uptime / 3600:.1f}시간입니다. "
+            f"(자동 재부팅 임계값 {hours:g}시간 초과) SMB는 유지한 채 VM만 재부팅합니다.")
+        started = self.reboot_vm(reason=f"가동 {hours:g}시간 초과")
+        if started:
+            self.last_action = f"자동 재부팅 ({hours:g}시간 초과)"
+            # 유휴 종료 카운터가 남아 재부팅 직후 VM을 다시 끄지 않도록 초기화한다.
+            self.low_cpu_count = 0
+        return started
+
+    def _should_deactivate_smb(self, last_vm_status: Optional[bool], current_vm_status: bool) -> bool:
+        """VM 종료 감지 시 SMB 공유를 내려야 하는지 판단한다.
+
+        재부팅 절차 중에는 VM이 잠시 stopped가 되므로 SMB를 유지한다.
+        """
+        if self._reboot_in_progress:
+            return False
+        return last_vm_status is not None and last_vm_status != current_vm_status and not current_vm_status
 
     def _run_vm_shutdown_workflow(self) -> None:
         """VM 종료 시 공통 후처리(종료시각 기록, SMB 비활성화)를 실행한다."""
+        # 재부팅 중에는 SMB를 유지하고 종료 시각도 기록하지 않는다.
+        if self._reboot_in_progress:
+            logging.info("재부팅 중이므로 VM 종료 후처리(SMB 비활성화)를 건너뜁니다.")
+            return
+
         # VM 종료 시간 저장
         self.save_last_shutdown_time()
 
@@ -1262,6 +1337,20 @@ class GShareManager:
                 logging.info(f"recent_mount_days 갱신: {v}")
             except (TypeError, ValueError):
                 logging.warning(f"recent_mount_days 변환 실패: {value}")
+        elif entity_id == "auto_reboot_hours":
+            try:
+                v = float(value)
+                if not math.isfinite(v) or v < 0 or v > 720:
+                    logging.warning(f"auto_reboot_hours 범위 오류: {v} (0~720)")
+                    return
+                self.config.VM_AUTO_REBOOT_HOURS = v
+                try:
+                    GshareConfig.update_yaml_config({'VM_AUTO_REBOOT_HOURS': v})
+                except Exception as ce:
+                    logging.error(f"auto_reboot_hours 설정 저장 실패: {ce}")
+                logging.info(f"auto_reboot_hours 갱신: {v:g}시간")
+            except (TypeError, ValueError):
+                logging.warning(f"auto_reboot_hours 변환 실패: {value}")
         else:
             logging.debug(f"처리되지 않은 number 엔티티: {entity_id}")
 
@@ -1435,7 +1524,8 @@ class GShareManager:
                         logging.error(f'VM 상태 확인 중 오류: {e}')
 
                 # VM 상태가 변경되었고, 현재 종료 상태인 경우
-                if last_vm_status is not None and last_vm_status != current_vm_status and not current_vm_status:
+                # (자동 재부팅으로 잠시 멈춘 경우에는 SMB를 내리지 않는다)
+                if self._should_deactivate_smb(last_vm_status, current_vm_status):
                     logging.info("VM이 종료되어 SMB 공유를 비활성화합니다.")
                     if self.smb_manager.deactivate_smb_share():
                         # SMB 비활성화 후 상태 즉시 업데이트
@@ -1487,16 +1577,15 @@ class GShareManager:
                 try:
                     self._process_pending_stop()
 
-                    if self.config.VM_MONITOR_ENABLED and self.proxmox_api.is_vm_running():
-                        # 안드로이드가 12시간 이상 가동되었으면 자동 재부팅
+                    if self.config.VM_MONITOR_ENABLED:
+                        # 설정된 시간 이상 가동 시 SMB는 유지한 채 VM만 자동 재부팅
                         try:
-                            uptime = self.proxmox_api.get_vm_uptime()
-                            if uptime is not None and uptime >= 43200:  # 12시간 (12 * 3600)
-                                logging.info(f"안드로이드 VM 가동 시간이 {uptime/3600:.1f}시간입니다. (12시간 임계값 초과) 자동 재부팅을 시작합니다.")
-                                self.reboot_vm()
+                            self.check_auto_reboot()
                         except Exception as ue:
                             logging.error(f"VM 업타임 체크 중 오류: {ue}")
 
+                    if (self.config.VM_MONITOR_ENABLED and not self._reboot_in_progress
+                            and self.proxmox_api.is_vm_running()):
                         cpu_usage = self.proxmox_api.get_cpu_usage()
                         if cpu_usage is not None:
                             logging.debug(f"현재 CPU 사용량: {cpu_usage}%")

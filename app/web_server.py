@@ -395,6 +395,7 @@ class GshareWebServer:
             'CPU_THRESHOLD': proxmox_cpu.get('threshold', 10),
             'CHECK_INTERVAL': proxmox_cpu.get('check_interval', 60),
             'THRESHOLD_COUNT': proxmox_cpu.get('threshold_count', 3),
+            'VM_AUTO_REBOOT_HOURS': proxmox.get('auto_reboot_hours', 0),
             'MOUNT_PATH': mount.get('path', '/mnt/gshare'),
             'GET_FOLDER_SIZE_TIMEOUT': mount.get('folder_size_timeout', 30),
             'NFS_PATH': nfs.get('path', ''),
@@ -496,6 +497,7 @@ class GshareWebServer:
                 'CPU_THRESHOLD': form_data.get('CPU_THRESHOLD', 10),
                 'CHECK_INTERVAL': form_data.get('CHECK_INTERVAL', 60),
                 'THRESHOLD_COUNT': form_data.get('THRESHOLD_COUNT', 3),
+                'VM_AUTO_REBOOT_HOURS': form_data.get('VM_AUTO_REBOOT_HOURS', ''),
                 'MOUNT_PATH': form_data.get('MOUNT_PATH', ''),
                 'GET_FOLDER_SIZE_TIMEOUT': form_data.get('GET_FOLDER_SIZE_TIMEOUT', 30),
                 'NFS_PATH': form_data.get('NFS_PATH', ''),
@@ -818,7 +820,7 @@ class GshareWebServer:
             if getattr(self.manager, '_reboot_in_progress', False):
                 return jsonify({"status": "error", "message": "이미 재부팅이 진행 중입니다."}), 400
 
-            self.manager.reboot_vm()
+            self.manager.reboot_vm(reason='웹 요청', force=True)
             return jsonify({"status": "success", "message": "VM 재부팅이 요청되었습니다 (SMB 유지)."})
         except Exception as e:
             return jsonify({"status": "error", "message": f"VM 재부팅 요청 실패: {str(e)}"}), 500
@@ -1898,6 +1900,7 @@ class GshareWebServer:
                     'CPU_THRESHOLD': yaml_config.get('proxmox', {}).get('cpu', {}).get('threshold', 10),
                     'CHECK_INTERVAL': yaml_config.get('proxmox', {}).get('cpu', {}).get('check_interval', 60),
                     'THRESHOLD_COUNT': yaml_config.get('proxmox', {}).get('cpu', {}).get('threshold_count', 3),
+                    'VM_AUTO_REBOOT_HOURS': yaml_config.get('proxmox', {}).get('auto_reboot_hours', 0),
                     'MOUNT_PATH': yaml_config.get('mount', {}).get('path', '/mnt/gshare'),
                     'GET_FOLDER_SIZE_TIMEOUT': yaml_config.get('mount', {}).get('folder_size_timeout', 30),
                     'NFS_PATH': yaml_config.get('nfs', {}).get('path', ''),
