@@ -6,6 +6,7 @@ proxmox:
     threshold: 10.0  # CPU 사용량 임계치 (%)
     check_interval: 60  # CPU 사용량 체크 간격 (초)
     threshold_count: 3  # 임계치 체크 횟수
+  auto_reboot_hours: 0  # Android VM 가동 시간이 이 값(시간) 이상이면 SMB는 유지한 채 VM만 재부팅 (0 = 비활성화)
 
 # 마운트 설정
 mount:

@@ -63,9 +63,10 @@ class MQTTManager:
             self.client.publish(availability_topic, "online", retain=True)
             command_topic = f"{self.config.MQTT_TOPIC_PREFIX}/command"
             self.client.subscribe(command_topic, qos=0)
-            # number 엔티티 set 토픽도 구독 (양방향: 값 변경 시 백엔드 메모리에 반영)
-            number_set_topic = f"{self.config.MQTT_TOPIC_PREFIX}/recent_mount_days/set"
-            self.client.subscribe(number_set_topic, qos=0)
+            # number 엔티티 set 토픽 구독 (양방향: 값 변경 시 백엔드 메모리에 반영)
+            for number_id in self._number_entity_ids:
+                self.client.subscribe(
+                    f"{self.config.MQTT_TOPIC_PREFIX}/{number_id}/set", qos=0)
         else:
             logging.error(f"MQTT 연결 실패, 결과 코드: {rc}")
             self.connected = False
@@ -74,23 +75,29 @@ class MQTTManager:
         logging.warning("MQTT 브로커 연결이 끊어졌습니다.")
         self.connected = False
 
+    @property
+    def _number_entity_ids(self) -> List[str]:
+        return ["recent_mount_days", "auto_reboot_hours"]
+
     def _on_message(self, client, userdata, msg):
         try:
             payload_raw = msg.payload.decode("utf-8").strip()
 
             # number 엔티티 set 토픽 처리: 숫자 페이로드를 number_set_handler로 위임
-            if msg.topic == f"{self.config.MQTT_TOPIC_PREFIX}/recent_mount_days/set":
+            for number_id in self._number_entity_ids:
+                if msg.topic != f"{self.config.MQTT_TOPIC_PREFIX}/{number_id}/set":
+                    continue
                 try:
                     value = float(payload_raw)
                     # state 토픽에 retain 발행 (Home Assistant에 현재 값 반영)
-                    state_topic = f"{self.config.MQTT_TOPIC_PREFIX}/recent_mount_days/state"
+                    state_topic = f"{self.config.MQTT_TOPIC_PREFIX}/{number_id}/state"
                     self.client.publish(state_topic, payload_raw, retain=True)
                     if self.number_set_handler:
-                        self.number_set_handler("recent_mount_days", value)
+                        self.number_set_handler(number_id, value)
                     else:
-                        logging.warning("number_set_handler가 등록되지 않아 days 값을 메모리에 반영하지 않습니다.")
+                        logging.warning(f"number_set_handler가 등록되지 않아 {number_id} 값을 메모리에 반영하지 않습니다.")
                 except ValueError:
-                    logging.warning(f"잘못된 number 페이로드: {payload_raw}")
+                    logging.warning(f"잘못된 number 페이로드: {number_id}={payload_raw}")
                 return
 
             data: Optional[Dict[str, Any]] = None
@@ -141,6 +148,15 @@ class MQTTManager:
                 self.client.publish(
                     f"{self.config.MQTT_TOPIC_PREFIX}/recent_mount_days/state",
                     str(rmd), retain=True)
+
+            # auto_reboot_hours number 엔티티 state_topic에 retain 발행
+            try:
+                auto_reboot_hours = float(getattr(self.config, 'VM_AUTO_REBOOT_HOURS', 0) or 0)
+            except (TypeError, ValueError):
+                auto_reboot_hours = 0.0
+            self.client.publish(
+                f"{self.config.MQTT_TOPIC_PREFIX}/auto_reboot_hours/state",
+                f"{auto_reboot_hours:g}", retain=True)
 
         except Exception as e:
             logging.error(f"MQTT 상태 발행 중 오류: {e}")
@@ -241,6 +257,20 @@ class MQTTManager:
                 "mode": "box",
                 "unit_of_measurement": "days",
                 "icon": "mdi:calendar-clock"
+            },
+            {
+                "name": "Auto Reboot Hours",
+                "id": "auto_reboot_hours",
+                "type": "number",
+                "command_topic": f"{self.config.MQTT_TOPIC_PREFIX}/auto_reboot_hours/set",
+                "state_topic": f"{self.config.MQTT_TOPIC_PREFIX}/auto_reboot_hours/state",
+                "min": 0,
+                "max": 720,
+                "step": 0.5,
+                "initial": 0,
+                "mode": "box",
+                "unit_of_measurement": "h",
+                "icon": "mdi:restart-alert"
             },
             {
                 "name": "Bulk Mount Recent",

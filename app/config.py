@@ -61,6 +61,8 @@ class GshareConfig:
     SMB_READ_ONLY: bool
     ## SMB 링크 디렉토리
     SMB_LINKS_DIR: str
+    ## Android VM 자동 재부팅 기준 가동 시간(시간). 0이면 비활성화
+    VM_AUTO_REBOOT_HOURS: float = 0.0
     ## SMB 공유 모드 (folder: 폴더 단위, file: 파일 단위)
     SMB_SHARE_MODE: str = 'folder'
     
@@ -115,6 +117,13 @@ class GshareConfig:
     def __post_init__(self):
         if self.TRANSCODING_RULES is None:
             self.TRANSCODING_RULES = []
+
+        # 자동 재부팅 시간: 숫자가 아니거나 음수면 비활성화(0)로 처리한다.
+        try:
+            auto_reboot_hours = float(self.VM_AUTO_REBOOT_HOURS)
+        except (TypeError, ValueError):
+            auto_reboot_hours = 0.0
+        self.VM_AUTO_REBOOT_HOURS = max(0.0, auto_reboot_hours)
 
     @classmethod
     def load_config(cls) -> 'GshareConfig':
@@ -183,6 +192,7 @@ class GshareConfig:
             'CPU_THRESHOLD': yaml_config['proxmox']['cpu'].get('threshold') or 10.0,
             'CHECK_INTERVAL': yaml_config['proxmox']['cpu'].get('check_interval') or 60,
             'THRESHOLD_COUNT': yaml_config['proxmox']['cpu'].get('threshold_count') or 3,
+            'VM_AUTO_REBOOT_HOURS': yaml_config['proxmox'].get('auto_reboot_hours') or 0,
             'MOUNT_PATH': yaml_config['mount'].get('path', '/mnt/gshare'),
             'GET_FOLDER_SIZE_TIMEOUT': yaml_config['mount'].get('folder_size_timeout') or 30,
             'SHUTDOWN_WEBHOOK_URL': yaml_config['credentials'].get('shutdown_webhook_url', ''),
@@ -287,6 +297,9 @@ class GshareConfig:
             yaml_config['proxmox']['cpu']['check_interval'] = int(config_dict['CHECK_INTERVAL'])
         if 'THRESHOLD_COUNT' in config_dict and str(config_dict['THRESHOLD_COUNT']).strip():
             yaml_config['proxmox']['cpu']['threshold_count'] = int(config_dict['THRESHOLD_COUNT'])
+        if 'VM_AUTO_REBOOT_HOURS' in config_dict and str(config_dict['VM_AUTO_REBOOT_HOURS']).strip():
+            auto_reboot_hours = max(0.0, float(config_dict['VM_AUTO_REBOOT_HOURS']))
+            yaml_config['proxmox']['auto_reboot_hours'] = auto_reboot_hours
         if 'MOUNT_PATH' in config_dict:
             yaml_config['mount']['path'] = config_dict['MOUNT_PATH']
         if 'GET_FOLDER_SIZE_TIMEOUT' in config_dict and str(config_dict['GET_FOLDER_SIZE_TIMEOUT']).strip():
@@ -414,7 +427,7 @@ class GshareConfig:
         
         # 템플릿 파일이 없으면 기본 설정 반환
         return {
-            'proxmox': {'node_name': '', 'vm_id': '', 'android_vm_ip': '', 'timeout': 5, 'cpu': {'threshold': 10.0, 'check_interval': 60, 'threshold_count': 3}},
+            'proxmox': {'node_name': '', 'vm_id': '', 'android_vm_ip': '', 'timeout': 5, 'cpu': {'threshold': 10.0, 'check_interval': 60, 'threshold_count': 3}, 'auto_reboot_hours': 0},
             'mount': {'path': '/mnt/gshare', 'folder_size_timeout': 30},
             'smb': {'share_name': 'gshare', 'comment': 'GShare SMB 공유', 'guest_ok': False, 'read_only': True, 'links_dir': '/mnt/gshare_links', 'port': 445, 'share_mode': 'folder'},
             'nfs': {'path': ''},
