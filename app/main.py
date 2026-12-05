@@ -1058,7 +1058,7 @@ class GShareManager:
             hours = float(getattr(self.config, 'VM_AUTO_REBOOT_HOURS', 0) or 0)
         except (TypeError, ValueError):
             hours = 0.0
-        if hours <= 0:
+        if not math.isfinite(hours) or hours <= 0:
             return False
 
         if not getattr(self.config, 'VM_MONITOR_ENABLED', True):
@@ -1340,7 +1340,7 @@ class GShareManager:
         elif entity_id == "auto_reboot_hours":
             try:
                 v = float(value)
-                if v < 0 or v > 720:
+                if not math.isfinite(v) or v < 0 or v > 720:
                     logging.warning(f"auto_reboot_hours 범위 오류: {v} (0~720)")
                     return
                 self.config.VM_AUTO_REBOOT_HOURS = v
